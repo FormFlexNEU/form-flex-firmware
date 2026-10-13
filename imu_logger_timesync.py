@@ -231,7 +231,9 @@ def reader(board, stop):
     while not stop.is_set():                     # until Ctrl+C sets the stop flag
         try:
             raw = board.ser.readline()           # waits for one full line (or 0.5 s timeout)
-        except serial.SerialException:
+        except Exception:                        # SerialException, or termios errors while the port closes
+            if stop.is_set():                    # ports are closing on Ctrl+C: expected, stay quiet
+                return
             print(f"\n# lost connection on {board.ser.port}")
             return
 
