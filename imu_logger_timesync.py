@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Clock-synced logger for imu_usb_timesync.ino: three ESP32-C3 boards, three
-USB cables, no extra wires.
+Clock-synced logger for imu_usb_timesync.ino: three ESP32-C3 boards, connected
+either with three USB cables or wirelessly over Bluetooth Low Energy (BLE).
 
 How the sync works:
   * 10x per second the laptop pings each board ("S<seq>"). The board replies
@@ -16,14 +16,27 @@ How the sync works:
     then interpolated to the exact moment of each forearm sample, so each CSV
     row is one instant in time.
 
-Usage:
+Over BLE the same pings are used, but BLE only delivers packets every
+15-30 ms, so the sync is coarser (a few ms instead of well under 1 ms).
+If a board drops out over BLE, the script reconnects on its own. Rows that
+fall in the gap are left out rather than filled in with made-up values.
+
+Usage (USB):
     pip install pyserial
     python imu_logger_timesync.py --list
     python imu_logger_timesync.py COM5 COM6 COM7 --label good_form
+
+Usage (Bluetooth):
+    pip install pyserial bleak
+    python imu_logger_timesync.py --ble --list
+    python imu_logger_timesync.py --ble --label good_form
 """
 import argparse
+import asyncio
 import csv
+import importlib.util
 import math
+import queue
 import statistics
 import threading
 import time
@@ -38,6 +51,14 @@ FIELDS = ["ax", "ay", "az", "gx", "gy", "gz"]
 SYNC_HZ = 10           # pings per second per board
 FIT_WINDOW_S = 30      # seconds of pings used for the clock fit
 WARMUP_PINGS = 20      # pings needed per board before logging starts
+MAX_GAP_S = 0.1        # a hole bigger than this in a board's data is a dropout: don't interpolate across it
+
+# BLE identifiers. Must match imu_usb_timesync.ino.
+BLE_PREFIX = "FormFlex-"                                  # boards advertise as FormFlex-fore etc.
+SERVICE_UUID = "7a5b1001-4f6f-4d6f-9e7a-464f4c455800"
+DATA_UUID = "7a5b1002-4f6f-4d6f-9e7a-464f4c455800"        # board -> laptop: D lines
+SYNC_UUID = "7a5b1003-4f6f-4d6f-9e7a-464f4c455800"        # board -> laptop: S ping replies
+PING_UUID = "7a5b1004-4f6f-4d6f-9e7a-464f4c455800"        # laptop -> board: "S<seq>\n"
 
 
 def now_us():
@@ -59,17 +80,235 @@ def tilt_from_down(ax, ay, az):
     return math.degrees(math.atan2(math.hypot(*others), -down))
 
 
+# ----------------------------------------------------------------------
+# Connections
+#
+# A board can be reached over a USB cable (SerialLink) or over Bluetooth
+# (BleLink). Both offer the same four things, so the rest of the script
+# doesn't care which one it's talking to:
+#   read_line()   -> (one line as bytes, laptop time it arrived). Returns
+#                    b"" after ~0.5 s with nothing. Raises if the link is gone.
+#   write(data)   send bytes to the board (used for pings)
+#   flush_input() throw away anything received so far
+#   close()
+# and a .port attribute with a human-readable name for messages.
+# ----------------------------------------------------------------------
+
+class SerialLink:
+    """A board on a USB cable."""
+
+    def __init__(self, port, baud):
+        self.port = port
+        self.ser = serial.Serial(port, baud, timeout=0.5)
+
+    def read_line(self):
+        raw = self.ser.readline()            # waits for one full line (or 0.5 s timeout)
+        return raw, now_us()                 # note the arrival time immediately
+
+    def write(self, data):
+        self.ser.write(data)
+
+    def flush_input(self):
+        self.ser.reset_input_buffer()
+
+    def close(self):
+        self.ser.close()
+
+
+class BleLoop:
+    """The BLE library (bleak) is asyncio-based. All BLE work runs on one
+    asyncio event loop in a background thread, so the rest of the script can
+    stay ordinary threads like the USB version."""
+
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        threading.Thread(target=self.loop.run_forever, daemon=True).start()
+
+    def run(self, coro, timeout=None):
+        """Run a coroutine on the BLE thread and wait for its result."""
+        return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout)
+
+    def submit(self, coro):
+        """Start a coroutine on the BLE thread without waiting for it."""
+        return asyncio.run_coroutine_threadsafe(coro, self.loop)
+
+
+async def ble_scan(seconds):
+    """Look for advertising FormFlex boards. Returns a list of (name, device)."""
+    from bleak import BleakScanner
+    found = await BleakScanner.discover(timeout=seconds, return_adv=True,
+                                        service_uuids=[SERVICE_UUID])
+    boards = []
+    for device, adv in found.values():
+        if SERVICE_UUID not in [u.lower() for u in adv.service_uuids]:
+            continue
+        boards.append((adv.local_name or device.name, device))
+    return boards
+
+
+def ble_scan_or_exit(ble, seconds):
+    """ble_scan(), but if Bluetooth itself isn't usable, stop with a plain message."""
+    from bleak.exc import BleakError
+    try:
+        return ble.run(ble_scan(seconds))
+    except BleakError as e:
+        raise SystemExit(f"Bluetooth isn't available ({e}). Turn Bluetooth on. On a Mac, also allow "
+                         "your terminal app under System Settings > Privacy & Security > Bluetooth.")
+
+
+def ble_find_boards(ble, scan_s=5.0, tries=4):
+    """Find exactly one FormFlex-fore, FormFlex-bicep and FormFlex-waist.
+    Returns a list of (name, device), or exits with a message saying what's wrong."""
+    wanted = [BLE_PREFIX + n for n in NAMES]
+    for attempt in range(tries):
+        print(f"Scanning for Bluetooth boards ({scan_s:.0f} s)...")
+        boards = ble_scan_or_exit(ble, scan_s)
+        names = [name for name, _ in boards]
+
+        doubles = sorted({n for n in names if n in wanted and names.count(n) > 1})
+        if doubles:
+            raise SystemExit(f"More than one board is advertising as {doubles}. "
+                             "Switch off the other set of sensors and try again.")
+        if all(n in names for n in wanted):
+            return [(n, d) for n, d in boards if n in wanted]
+
+        missing = [n for n in wanted if n not in names]
+        print(f"  not found yet: {missing}" + (f"  (saw: {names})" if names else ""))
+
+    raise SystemExit("Could not find all three boards. Check that they're powered on, "
+                     "flashed with the BLE version of the sketch, and not connected to "
+                     "another computer. (Run with --ble --list to see what's nearby.)")
+
+
+class BleLink:
+    """A board over Bluetooth.
+
+    The board sends its lines as notifications on two characteristics: DATA
+    (IMU samples) and SYNC (ping replies). A notification can hold less than
+    a full line, so bytes are collected per characteristic until a '\\n'
+    arrives, then the complete line is queued for read_line().
+
+    If the connection drops, this keeps trying to reconnect in the background.
+    """
+
+    def __init__(self, ble, name, device):
+        self.ble = ble
+        self.name = name
+        self.device = device
+        self.port = name                     # used in messages, like a COM port name
+        self.lines = queue.Queue()           # (line bytes, laptop arrival time)
+        self.partial = {DATA_UUID: b"", SYNC_UUID: b""}
+        self.client = None
+        self.connected = False
+        self.closing = False
+        self.reconnecting = False
+
+    def connect(self):
+        """First connection. A few tries, then give up with a clear message."""
+        for attempt in range(3):
+            try:
+                self.ble.run(asyncio.wait_for(self._connect(), timeout=20))
+                return
+            except Exception as e:
+                err = e
+                print(f"  couldn't connect to {self.name} ({e!r}), retrying...")
+        raise SystemExit(f"Could not connect to {self.name}: {err!r}")
+
+    async def _connect(self):
+        from bleak import BleakClient
+        # bleak's own timeout (15 s) is shorter than the wait_for() around this (20 s),
+        # so a slow attempt is cleaned up by bleak instead of finishing later unseen
+        client = BleakClient(self.device, disconnected_callback=self._on_disconnect, timeout=15)
+        await client.connect()
+        try:
+            # Fresh connection: drop any half line left over from the last one
+            self.partial = {DATA_UUID: b"", SYNC_UUID: b""}
+            await client.start_notify(DATA_UUID, lambda _c, d: self._on_bytes(DATA_UUID, d))
+            await client.start_notify(SYNC_UUID, lambda _c, d: self._on_bytes(SYNC_UUID, d))
+        except BaseException:
+            await client.disconnect()        # half set up is no use; the caller will retry
+            raise
+        self.client = client
+        if not client.is_connected:          # dropped during setup, before we were watching
+            raise ConnectionError("disconnected during setup")
+        self.connected = True
+
+    def _on_bytes(self, uuid, data):
+        """Runs on the BLE thread each time a notification arrives."""
+        t_recv = now_us()                    # arrival time first: it matters for ping replies
+        buf = self.partial[uuid] + bytes(data)
+        *complete, rest = buf.split(b"\n")
+        for line in complete:
+            self.lines.put((line, t_recv))
+        self.partial[uuid] = rest[-512:]     # a line is ~60 bytes; never let junk grow forever
+
+    def _on_disconnect(self, client):
+        if client is not self.client:
+            return                           # an old or half-made connection, not the live one
+        self.connected = False
+        if self.closing or self.reconnecting:
+            return
+        self.reconnecting = True
+        print(f"\n# lost Bluetooth connection to {self.name}, reconnecting...")
+        # safe to call from any thread; keep the task, asyncio only weakly references it
+        self.reconnect_task = self.ble.submit(self._reconnect())
+
+    async def _reconnect(self):
+        from bleak import BleakScanner
+        try:
+            while not self.closing:
+                try:
+                    # The board re-advertises after a disconnect. Look it up again
+                    # (helps on Windows/Linux), then connect.
+                    found = await BleakScanner.find_device_by_address(self.device.address, timeout=5)
+                    if found is not None:
+                        self.device = found
+                    await asyncio.wait_for(self._connect(), timeout=20)
+                    print(f"\n# reconnected to {self.name}")
+                    return
+                except Exception:
+                    await asyncio.sleep(1)
+        finally:
+            self.reconnecting = False
+
+    def read_line(self):
+        try:
+            return self.lines.get(timeout=0.5)
+        except queue.Empty:
+            return b"", now_us()
+
+    def write(self, data):
+        if not self.connected:
+            return                           # mid-reconnect: this ping is simply lost
+        client = self.client
+        # Write Without Response: goes out at the next BLE connection event.
+        # Don't wait for it; send_ping() already noted the send time.
+        self.ble.submit(client.write_gatt_char(PING_UUID, data, response=False))
+
+    def flush_input(self):
+        while not self.lines.empty():
+            self.lines.get_nowait()
+
+    def close(self):
+        self.closing = True
+        if self.client is not None:
+            try:
+                self.ble.run(self.client.disconnect(), timeout=5)
+            except Exception:
+                pass
+
+
 class Board:
     """Everything the laptop knows about ONE ESP32 board.
 
-    There is one Board object per USB port. It holds:
-      * the serial connection
+    There is one Board object per connection. It holds:
+      * the connection (USB cable or Bluetooth)
       * the clock-sync data (pings and the fitted board->laptop formula)
       * a queue of IMU samples waiting to be lined up with the other boards
     """
 
-    def __init__(self, ser):
-        self.ser = ser               # the open serial port for this board
+    def __init__(self, link):
+        self.link = link             # the open connection to this board (SerialLink or BleLink)
         self.name = None             # "fore", "bicep" or "waist" (learned from the board's messages)
 
         # Several threads touch this object at once (the reader thread adds data,
@@ -118,9 +357,9 @@ class Board:
                     del self.pending[k]
         try:
             # Ping format the board expects: "S" + sequence number + newline, e.g. "S42\n"
-            self.ser.write(f"S{seq}\n".encode())
-        except serial.SerialException:
-            pass  # cable unplugged etc.; the reader thread reports that
+            self.link.write(f"S{seq}\n".encode())
+        except Exception:
+            pass  # cable unplugged, Bluetooth dropped etc.; the reader thread reports that
 
     def add_ping_reply(self, seq, board_us, t_recv):
         """Handle the board's answer to a ping and update the clock formula.
@@ -220,8 +459,8 @@ class Board:
 
 
 def reader(board, stop):
-    """Runs in its own thread, one per board. Reads lines from the USB port
-    forever and sends each one to the right place.
+    """Runs in its own thread, one per board. Reads lines from the board
+    (USB or Bluetooth) forever and sends each one to the right place.
 
     The board sends three kinds of lines:
       "D,fore,123456,ax,ay,az,gx,gy,gz"   an IMU sample  (D = data)
@@ -230,23 +469,22 @@ def reader(board, stop):
     """
     while not stop.is_set():                     # until Ctrl+C sets the stop flag
         try:
-            raw = board.ser.readline()           # waits for one full line (or 0.5 s timeout)
+            # One full line (or b"" after a 0.5 s timeout), plus the laptop time
+            # it arrived. The arrival time is noted as early as possible: for
+            # ping replies, every microsecond of delay makes the sync worse.
+            raw, t_recv = board.link.read_line()
         except Exception:                        # SerialException, or termios errors while the port closes
             if stop.is_set():                    # ports are closing on Ctrl+C: expected, stay quiet
                 return
-            print(f"\n# lost connection on {board.ser.port}")
+            print(f"\n# lost connection on {board.link.port}")
             return
-
-        # Note the arrival time immediately. For ping replies, every microsecond
-        # of delay here would make the sync slightly worse.
-        t_recv = now_us()
 
         line = raw.decode(errors="ignore").strip()   # bytes -> text, drop the newline
         if not line:
             continue                             # timeout with nothing received
 
         if line.startswith("#"):                 # status/error message from the board
-            print(f"\n[{board.ser.port}] {line}")
+            print(f"\n[{board.link.port}] {line}")
             continue
 
         parts = line.split(",")
@@ -279,8 +517,11 @@ def pinger(boards, stop):
 def interpolate(board, T):
     """Value of this board's signal at laptop time T.
     Returns ('ok', vals), ('wait', None) if data isn't here yet,
-    or ('skip', None) if this board has no data that early."""
+    or ('skip', None) if this board has no data for that moment (none that
+    early, or T falls in a dropout)."""
     with board.lock:
+        if board.fit is None:                    # just rebooted, clock not synced again yet
+            return "wait", None
         s = board.samples
         while len(s) >= 2 and board.to_laptop(s[1][0]) <= T:
             s.popleft()
@@ -292,6 +533,8 @@ def interpolate(board, T):
         if len(s) < 2:
             return "wait", None
         t1 = board.to_laptop(s[1][0])
+        if t1 - t0 > MAX_GAP_S * 1e6:            # T is inside a hole (e.g. Bluetooth dropped out):
+            return "skip", None                  # don't invent values by drawing a line across it
         w = (T - t0) / (t1 - t0) if t1 > t0 else 0.0
         v0, v1 = s[0][1], s[1][1]
         return "ok", [a + w * (b - a) for a, b in zip(v0, v1)]
@@ -303,11 +546,29 @@ def main():
     p.add_argument("ports", nargs="*")                     # the three serial ports, any order
     p.add_argument("--baud", type=int, default=115200)
     p.add_argument("--label", default="trial")             # test-case name, used in the file name
-    p.add_argument("--list", action="store_true")          # just show available ports
+    p.add_argument("--list", action="store_true")          # just show available ports (or BLE boards with --ble)
+    p.add_argument("--ble", action="store_true")           # connect over Bluetooth instead of USB
     args = p.parse_args()
 
+    if args.ble:
+        if importlib.util.find_spec("bleak") is None:     # only needed for Bluetooth
+            raise SystemExit("Bluetooth needs the bleak package:  pip install bleak")
+        if args.ports:
+            raise SystemExit("With --ble, don't give ports: the boards are found by name.")
+        ble = BleLoop()
+
+        # With --list, show the FormFlex boards that are advertising and quit
+        if args.list:
+            print("Scanning for Bluetooth boards (5 s)...")
+            found = ble_scan_or_exit(ble, 5.0)
+            for name, device in found:
+                print(f"  {name}  ({device.address})")
+            if not found:
+                print("  none found")
+            return
+
     # With --list (or without exactly 3 ports), show the ports and quit
-    if args.list or len(args.ports) != 3:
+    elif args.list or len(args.ports) != 3:
         print("Available ports:")
         for port in serial.tools.list_ports.comports():
             print(port)
@@ -317,11 +578,21 @@ def main():
         return
 
     # ---- Connect to the boards ----
-    boards = [Board(serial.Serial(pt, args.baud, timeout=0.5)) for pt in args.ports]
-    print("Waiting for boards to boot...")
-    time.sleep(2.5)                     # opening a port can restart some boards
+    if args.ble:
+        boards = []
+        for name, device in ble_find_boards(ble):
+            print(f"Connecting to {name}...")
+            link = BleLink(ble, name, device)
+            link.connect()              # one at a time: connecting while busy confuses some Bluetooth stacks
+            boards.append(Board(link))
+        hint = "Check the board is on and the sketch with BLE support is uploaded."
+    else:
+        boards = [Board(SerialLink(pt, args.baud)) for pt in args.ports]
+        print("Waiting for boards to boot...")
+        time.sleep(2.5)                 # opening a port can restart some boards
+        hint = "Check sketch upload and 'USB CDC On Boot'."
     for b in boards:
-        b.ser.reset_input_buffer()      # throw away anything sent during boot
+        b.link.flush_input()            # throw away anything sent during boot
 
     # Start the background threads: one reader per board, plus one pinger
     stop = threading.Event()            # set on exit to tell the threads to stop
@@ -335,8 +606,8 @@ def main():
     while not all(b.ready() and b.name for b in boards):
         time.sleep(0.1)
         if time.time() - t_start > 15:  # nag every 15 s if a board isn't responding
-            missing = [b.ser.port for b in boards if not (b.ready() and b.name)]
-            print(f"Still no sync from {missing}. Check sketch upload and 'USB CDC On Boot'.")
+            missing = [b.link.port for b in boards if not (b.ready() and b.name)]
+            print(f"Still no sync from {missing}. {hint}")
             t_start = time.time()
 
     # Match boards to body parts by the name each one reports (this is why port order doesn't matter)
@@ -344,6 +615,8 @@ def main():
     if sorted(by_name) != sorted(NAMES):
         print(f"Expected boards {NAMES}, got {list(by_name)}. Check BODY_PART on each board.")
         stop.set()
+        for b in boards:
+            b.link.close()
         return
     fore, bicep, waist = by_name["fore"], by_name["bicep"], by_name["waist"]
 
@@ -365,32 +638,35 @@ def main():
         try:
             # ---- Main loop: one CSV row per forearm sample ----
             while True:
-                # Look at the oldest forearm sample that hasn't been written yet
+                # Look at the oldest forearm sample that hasn't been written yet,
+                # and convert its time to laptop time (inside the lock, because a
+                # reboot or reconnect can reset the clock formula at any moment)
                 with fore.lock:
                     if not fore.samples or fore.fit is None:
                         item = None
                     else:
                         item = fore.samples[0]
+                        T = fore.to_laptop(item[0])
                 if item is None or bicep.fit is None or waist.fit is None:
                     time.sleep(0.002)   # nothing to do yet
                     continue
 
-                # Convert its time to laptop time, then get the bicep and waist
-                # readings at that exact moment
+                # Get the bicep and waist readings at that exact moment
                 f_us, f_vals = item
-                T = fore.to_laptop(f_us)
                 sb, b_vals = interpolate(bicep, T)
                 sw, w_vals = interpolate(waist, T)
 
-                if "skip" in (sb, sw):           # other board has no data this early
-                    with fore.lock:
-                        fore.samples.popleft()
-                    continue
-                if "wait" in (sb, sw):           # other board's data still in transit
-                    time.sleep(0.002)
+                if "wait" in (sb, sw) and "skip" not in (sb, sw):
+                    time.sleep(0.002)            # other board's data still in transit
                     continue
                 with fore.lock:
-                    fore.samples.popleft()       # all three ready: this sample is done
+                    # Done with this sample: written below, or skipped because another
+                    # board has no data for that moment. (Only remove it if it's still
+                    # the oldest one; a forearm reboot may have cleared the queue.)
+                    if fore.samples and fore.samples[0] is item:
+                        fore.samples.popleft()
+                if "skip" in (sb, sw):
+                    continue
 
                 if T0 is None:
                     T0 = T
@@ -413,8 +689,10 @@ def main():
                     baseline = (bicep_t, waist_t)
 
                 # Update the live readout 5 times per second
+                # (and push rows to disk, so the live bridge sees them right away)
                 if time.time() - last_print >= 0.2:
                     last_print = time.time()
+                    f.flush()
                     err = max(b.err_ms or 0 for b in boards)
                     print(f"\relbow {elbow:6.1f} deg | "
                           f"upper-arm drift {bicep_t - baseline[0]:+6.1f} | "
@@ -425,7 +703,7 @@ def main():
         finally:                        # always stop threads and release the ports
             stop.set()
             for b in boards:
-                b.ser.close()
+                b.link.close()
 
 
 if __name__ == "__main__":
